@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/openshift-online/gecko/controllers/client/transport"
+	"github.com/openshift-online/gecko/controllers/garaccess"
 	"github.com/openshift-online/gecko/controllers/nodepool/manifest"
 	"github.com/openshift-online/gecko/controllers/util/catalog"
 	"github.com/openshift-online/gecko/controllers/util/constants"
@@ -43,6 +44,8 @@ type Reconciler struct {
 	// evaluated from a stale informer cache at a dispatch boundary; it falls
 	// back to the cached client when not configured.
 	iamCatalogReader client.Reader
+	garReader        client.Reader
+	garConfig        garaccess.Config
 }
 
 // New creates a new nodepool Reconciler.
@@ -202,9 +205,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		return reconcile.Result{}, fmt.Errorf("nodepool reconciler: apply resources: %w", err)
 	}
 
-	// If status is stale, skip condition updates and requeue quickly.
+	// Gates, pending commitments and stale downstream feedback all retry quickly.
 	if mwStatus != nil && mwStatus.Stale {
-		log.Infof(ctx, "nodepool reconciler: nodepool %s status is stale, requeueing after %s", nodepoolID, requeuePending)
 		return reconcile.Result{RequeueAfter: requeuePending}, nil
 	}
 
@@ -301,9 +303,9 @@ func (r *Reconciler) handleDeletion(ctx context.Context, np *privatev1.NodePool,
 		return reconcile.Result{}, nil
 	}
 
-	// Only call transport.Delete if resources were applied to an MC.
+	// Probe the placed group even if the first Apply was interrupted before
+	// Gecko could record status. Never consult KCC during deletion.
 	if clusterFound &&
-		meta.FindStatusCondition(np.Status.Conditions, "NodePoolResourcesApplied") != nil &&
 		cluster.Status.PlacementResult != nil && cluster.Status.PlacementResult.ManagementClusterName != "" {
 		mcName := cluster.Status.PlacementResult.ManagementClusterName
 
@@ -353,8 +355,10 @@ func (r *Reconciler) handleDeletion(ctx context.Context, np *privatev1.NodePool,
 		// All DeleteDesires successful — cleanup before removing finalizer.
 		log.Infof(ctx, "nodepool reconciler: deletion complete for nodepool %s, cleaning up %d DeleteDesires",
 			np.Name, deleteStatus.TotalCount)
-		if err := r.transport.CleanupDeleteDesires(ctx, mcName, groupKey); err != nil {
-			return reconcile.Result{}, fmt.Errorf("nodepool reconciler: cleanup delete desires: %w", err)
+		if deleteStatus.TotalCount > 0 {
+			if err := r.transport.CleanupDeleteDesires(ctx, mcName, groupKey); err != nil {
+				return reconcile.Result{}, fmt.Errorf("nodepool reconciler: cleanup delete desires: %w", err)
+			}
 		}
 	} else {
 		log.Infof(ctx, "nodepool reconciler: parent cluster not available for nodepool %s, skipping transport cleanup", np.Name)
@@ -465,6 +469,9 @@ func (r *Reconciler) applyResources(ctx context.Context, np *privatev1.NodePool,
 		// Fail-closed and level-triggered: the next reconcile retries.
 		return &transport.Status{Stale: true}, false, nil
 	}
+	if waiting, err := r.waitForGAR(ctx, before, np, cluster, managementCluster, groupKey); waiting || err != nil {
+		return &transport.Status{Stale: true}, false, err
+	}
 	// With enforcement disabled the gate condition is informational: it is
 	// persisted by Reconcile's regular post-Apply status write, never a
 	// dedicated stale round-trip, so staged activation can observe what
@@ -554,10 +561,14 @@ func (r *Reconciler) iamGate(np *privatev1.NodePool, evaluation *catalog.Dispatc
 func (r *Reconciler) acknowledgeDispatch(ctx context.Context, np *privatev1.NodePool, cluster *privatev1.Cluster, upgrading bool, submitted *metav1.Condition, evaluation *catalog.DispatchEvaluation) error {
 	needAck := (upgrading && submitted.Status != metav1.ConditionTrue) ||
 		(evaluation.Intent != nil && !evaluation.Intent.MatchesReceipt(dispatchedReceipt(np.Status.IAMDispatch), string(np.UID), string(cluster.UID)))
-	if !needAck {
+	waitingOnGAR := isWaitingOnGAR(np)
+	if !needAck && !waitingOnGAR {
 		return nil
 	}
 	before := np.DeepCopy()
+	if waitingOnGAR {
+		setWaitingNPConditions(np, "DispatchPending", "Waiting for the management cluster to report NodePool status")
+	}
 	if upgrading && submitted.Status != metav1.ConditionTrue {
 		meta.SetStatusCondition(&np.Status.Conditions, metav1.Condition{
 			Type: privatev1.NodePoolUpgradeSubmitted, Status: metav1.ConditionTrue,
@@ -622,11 +633,15 @@ func installationVersion(np *privatev1.NodePool) string {
 // setWaitingNPConditions sets NodePoolResourcesApplied and NodePoolAvailable to Unknown.
 // Returns true if either condition changed.
 func setWaitingNPConditions(np *privatev1.NodePool, reason, message string) bool {
+	return setWaitingNPConditionsWithResourceReason(np, reason, message, reason)
+}
+
+func setWaitingNPConditionsWithResourceReason(np *privatev1.NodePool, reason, message, resourceReason string) bool {
 	gen := np.Generation
 	a := meta.SetStatusCondition(&np.Status.Conditions, metav1.Condition{
 		Type:               "NodePoolResourcesApplied",
 		Status:             metav1.ConditionUnknown,
-		Reason:             reason,
+		Reason:             resourceReason,
 		Message:            message,
 		ObservedGeneration: gen,
 	})

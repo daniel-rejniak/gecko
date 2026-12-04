@@ -38,6 +38,10 @@ func NewCommand(rf *setup.RootFlags) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("create manager: %w", err)
 			}
+			gecko, err := client.New(mgr.GetConfig(), client.Options{Scheme: mgr.GetScheme(), Mapper: mgr.GetRESTMapper()})
+			if err != nil {
+				return fmt.Errorf("create direct Gecko client: %w", err)
+			}
 			// KCC always lives in the regional Kubernetes API, not --orlop-url.
 			kccConfig, err := ctrl.GetConfig()
 			if err != nil {
@@ -57,7 +61,7 @@ func NewCommand(rf *setup.RootFlags) *cobra.Command {
 			if err := mgr.Add(kccCache); err != nil {
 				return fmt.Errorf("register IAMPolicyMember cache: %w", err)
 			}
-			rec, err := garaccess.New(log, mgr.GetAPIReader(), kcc, config)
+			rec, err := garaccess.New(log, gecko, kcc, config)
 			if err != nil {
 				return fmt.Errorf("create GAR access reconciler: %w", err)
 			}

@@ -2,6 +2,7 @@ package garaccess
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -14,22 +15,25 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
-const retryPending = 5 * time.Second
+const (
+	retryPending = 5 * time.Second
+	refreshGrant = time.Minute
+)
 
 // Reconciler maintains one shared grant per customer project and repository.
 type Reconciler struct {
-	reader client.Reader
+	gecko  client.Client
 	kcc    client.Client
 	config Config
 	log    logger.Logger
 }
 
-// New requires a direct Gecko API reader and a direct regional KCC client.
-func New(log logger.Logger, reader client.Reader, kcc client.Client, config Config) (*Reconciler, error) {
+// New requires direct Gecko and regional KCC clients.
+func New(log logger.Logger, gecko client.Client, kcc client.Client, config Config) (*Reconciler, error) {
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
-	return &Reconciler{reader: reader, kcc: kcc, config: config, log: log}, nil
+	return &Reconciler{gecko: gecko, kcc: kcc, config: config, log: log}, nil
 }
 
 // Reconcile uses the logical customer-project namespace as its queue key.
@@ -38,24 +42,34 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	if project == "" {
 		return reconcile.Result{}, fmt.Errorf("customer project namespace is empty")
 	}
-	consumerCount, member, err := r.consumers(ctx, project)
+	clusters, member, err := r.consumers(ctx, project)
 	if err != nil {
-		return reconcile.Result{}, err
+		return reconcile.Result{}, errors.Join(err, r.reportReadiness(ctx, clusters, Readiness{Reason: "ProjectIdentityConflict"}))
 	}
-	r.log.Infof(ctx, "gar-access: customer project %s has %d Clusters", project, consumerCount)
-	if consumerCount == 0 {
+	r.log.Infof(ctx, "gar-access: customer project %s has %d Clusters", project, len(clusters))
+	if len(clusters) == 0 {
 		return r.removeGrants(ctx, project)
 	}
 	if member == "" {
-		return reconcile.Result{}, nil
+		return reconcile.Result{}, r.reportReadiness(ctx, clusters, Readiness{})
 	}
-	return r.ensureGrant(ctx, project, member)
+	result, observation, err := r.ensureGrant(ctx, project, member)
+	if err := errors.Join(err, r.reportReadiness(ctx, clusters, observation)); err != nil {
+		return reconcile.Result{}, err
+	}
+	if result.RequeueAfter == 0 && observation.Reason != grantDeleting {
+		// KCC events usually refresh the view sooner; polling also covers
+		// drift that no longer matches the event mapper. Final deletion still
+		// relies on KCC's deletion event, as before.
+		result.RequeueAfter = refreshGrant
+	}
+	return result, nil
 }
 
-func (r *Reconciler) consumers(ctx context.Context, project string) (int, string, error) {
+func (r *Reconciler) consumers(ctx context.Context, project string) ([]privatev1.Cluster, string, error) {
 	var clusters privatev1.ClusterList
-	if err := r.reader.List(ctx, &clusters, client.InNamespace(project)); err != nil {
-		return 0, "", fmt.Errorf("list Clusters for customer project %s: %w", project, err)
+	if err := r.gecko.List(ctx, &clusters, client.InNamespace(project)); err != nil {
+		return nil, "", fmt.Errorf("list Clusters for customer project %s: %w", project, err)
 	}
 	member := ""
 	// Every extant Cluster counts, including deleting Clusters and those
@@ -63,7 +77,7 @@ func (r *Reconciler) consumers(ctx context.Context, project string) (int, string
 	for i := range clusters.Items {
 		cluster := &clusters.Items[i]
 		if cluster.Namespace != project {
-			return 0, "", fmt.Errorf("cluster %s must belong to customer project %s", cluster.Name, project)
+			return nil, "", fmt.Errorf("cluster %s must belong to customer project %s", cluster.Name, project)
 		}
 		clusterMember, err := customerPrincipalSet(cluster)
 		if err != nil {
@@ -72,11 +86,11 @@ func (r *Reconciler) consumers(ctx context.Context, project string) (int, string
 			continue
 		}
 		if member != "" && member != clusterMember {
-			return 0, "", fmt.Errorf("clusters in customer project %s disagree on the project number", project)
+			return clusters.Items, "", fmt.Errorf("clusters in customer project %s disagree on the project number", project)
 		}
 		member = clusterMember
 	}
-	return len(clusters.Items), member, nil
+	return clusters.Items, member, nil
 }
 
 // PolicyMemberToProject recovers reconciliation on KCC updates and restarts.

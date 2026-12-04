@@ -4,10 +4,9 @@
 `roles/artifactregistry.reader` IAMPolicyMember per customer project. Config
 Connector (KCC) applies the declaration to Google Cloud.
 
-Grant reconciliation is asynchronous: it does not gate Cluster or NodePool
-provisioning, change readiness, or pause running workers. Early provisioning can
-encounter downstream image-pull/bootstrap failures while access is pending. No
-service accounts, credential helpers, or image mirrors are created.
+Grant reconciliation is asynchronous. Cluster creation and NodePool API
+acceptance do not wait on it. New NodePools wait before their first downstream
+dispatch. No service accounts, credential helpers, or image mirrors are created.
 
 ## Cluster identity
 
@@ -27,8 +26,8 @@ another project. It assumes WIF and workers share the customer project, as in
 Google. Malformed identities are logged and excluded from grant identity selection,
 but their Clusters still count for retention. If the initial inventory contains
 Clusters but no eligible identity, Gecko leaves grants unchanged. Conflicting
-eligible identities return an error. These conditions do not trigger grant cleanup
-or block NodePool provisioning. No hardcoded mapping or cloud lookup is used.
+eligible identities return an error. These conditions do not trigger grant
+cleanup. A new NodePool without a valid matching grant waits.
 
 ## Configuration and permissions
 
@@ -42,8 +41,10 @@ garAccess:
 ```
 
 Regional Terraform publishes this name as the Argo root Helm value
-`gar_quay_repository`. The regional Argo Application must pass it to the chart as
-`garAccess.repository`; the chart supplies `--gar-repository` to the controller.
+`gar_quay_repository`. Pass it as `garAccess.repository` to both regional
+`gecko-gar-access` and `gecko-nodepool` charts, with the same `garAccess.iamNamespace`.
+Install the grant controller and permissions before rolling out the updated
+NodePool controller. There is no additional gate enable flag.
 Gecko does not read the `argocd-cluster` Secret directly. Missing or malformed
 repository values fail Helm rendering or controller startup.
 
@@ -57,14 +58,25 @@ repository to the regional KCC Google service account:
 - `artifactregistry.repositories.setIamPolicy`
 
 No customer `compute.projects.get` or `iam.serviceAccounts.get` grant is required.
-GAR has Cluster read/watch and namespace-scoped IAMPolicyMember RBAC, but no Cluster
-status writes. NodePool has no KCC access and consumes no GAR configuration.
+The grant controller owns the Cluster grant condition. The NodePool controller
+only has `get` access to IAMPolicyMembers in the configured regional namespace;
+it does not write grants or call Google IAM.
 
-## Deferred NodePool gate
+## NodePool dispatch
 
-An opt-in NodePool provisioning gate is separate follow-up work in
-[GCP-1394](https://redhat.atlassian.net/browse/GCP-1394). It is not included here:
-there are no GAR gate flags, Helm settings, or readiness checks in NodePool.
+Before recording a new dispatch commitment, the controller checks that the
+exact grant is active, unconditional, not deleting, and `Ready=True` for its
+current KCC generation. It checks again on the reconcile that actually sends
+the first apply request. While waiting, `NodePoolAvailable` reports
+`GARReaderGrantPending` or `GARReaderGrantCheckFailed` and the controller retries.
+
+An observed worker version, an acknowledged IAM dispatch for the object and
+parent, or persisted ApplyDesires for the placed NodePool group count as
+started. A pending IAM receipt without downstream evidence does not count
+across restarts. A partially delivered apply with persisted ApplyDesires can
+resume. Once started, scale-out, replacement, and upgrades are not gated;
+workers can still fail to pull images if the grant is lost. Deletion never
+reads KCC.
 
 ## Lifecycle
 
@@ -104,8 +116,11 @@ is an accepted shared-dev limitation, not cross-deployment ownership coordinatio
 
 KCC owns reconciliation status. Declaration existence is not proof of success:
 inspect `Ready=True` and ensure `status.observedGeneration` matches
-`metadata.generation`. Status is available through the regional Kubernetes API,
-not Gecko's public Cluster status. An authenticated pull must verify effective access.
+`metadata.generation`. Gecko's private Cluster status shows the last observation
+as `GARReaderGrantReady`: `True` means KCC reported the matching grant ready,
+`False` means it wasn't ready, and `Unknown` means Gecko couldn't check it. The
+condition's `observedGeneration` identifies the Cluster revision, not the
+age of the observation. An authenticated pull must verify effective access.
 KCC readiness can remain stale after external IAM changes until its next
 reconciliation, and IAM propagation can lag a successful reconciliation.
 
@@ -113,8 +128,10 @@ For an authorized dev rollout, check:
 
 1. Existing/new Clusters are adopted; same-project Clusters share one grant and
    another project gets a separate grant.
-2. Invalid identity and pending/failed KCC reconciliation do not block provisioning
-   or remove existing grants.
+2. Create a new NodePool while its grant is pending. Confirm the waiting status
+   and no downstream dispatch, then let KCC report Ready for the current
+   generation and confirm the same NodePool dispatches without recreation.
+   Confirm an already-dispatched NodePool and deletion don't wait on KCC.
 3. Access remains through deleting Clusters and is revoked only after the last
    Cluster is fully removed through normal worker teardown.
 4. Project-owned default and non-default accounts can pull from GAR; unrelated IAM

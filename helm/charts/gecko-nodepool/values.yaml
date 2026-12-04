@@ -19,6 +19,11 @@ workers: 10
 # staged rollout can validate them before enforcement is activated.
 iamDispatchEnforcement: false
 
+# Match the regional gecko-gar-access release.
+garAccess:
+  repository: ""
+  iamNamespace: gecko-system
+
 serviceAccount:
   create: true
   annotations: {}

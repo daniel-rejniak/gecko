@@ -79,7 +79,7 @@ func controllerGrant(config Config, cluster *privatev1.Cluster) *unstructured.Un
 	return policy
 }
 
-func controllerReconciler(t *testing.T, reader client.Reader, kcc client.Client, config Config) *Reconciler {
+func controllerReconciler(t *testing.T, reader client.Client, kcc client.Client, config Config) *Reconciler {
 	t.Helper()
 	log, err := logger.NewLogger(logger.Config{Level: "info", Format: logger.FormatText, Writer: io.Discard})
 	require.NoError(t, err)
@@ -144,7 +144,7 @@ func TestReconcileCreatesSharedGrantForExistingClusters(t *testing.T) {
 	before := policy.DeepCopy()
 	result, err = controllerReconciler(t, reader, kcc, config).Reconcile(ctx, request)
 	require.NoError(t, err)
-	require.Equal(t, reconcile.Result{}, result)
+	require.Equal(t, refreshGrant, result.RequeueAfter)
 	policies = controllerPolicies(t, kcc)
 	require.Len(t, policies, 1)
 	require.Equal(t, before.Object, policies[0].Object)
@@ -397,7 +397,7 @@ func TestReconcilePreservesKCCStatusAndUnownedMetadata(t *testing.T) {
 	result, err := controllerReconciler(t, reader, kcc, config).Reconcile(ctx,
 		reconcile.Request{NamespacedName: client.ObjectKey{Namespace: cluster.Namespace}})
 	require.NoError(t, err, "KCC failure must not turn grant declaration reconciliation into a provisioning gate")
-	require.Equal(t, reconcile.Result{}, result)
+	require.Equal(t, refreshGrant, result.RequeueAfter)
 	stored := NewPolicyMember()
 	require.NoError(t, kcc.Get(ctx, client.ObjectKeyFromObject(policy), stored))
 	require.Equal(t, status, stored.Object["status"])

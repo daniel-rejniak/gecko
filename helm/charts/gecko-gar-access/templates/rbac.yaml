@@ -9,6 +9,9 @@ rules:
   - apiGroups: ["gcp.managed.openshift.io"]
     resources: ["clusters"]
     verbs: ["get", "list", "watch"]
+  - apiGroups: ["gcp.managed.openshift.io"]
+    resources: ["clusters/status"]
+    verbs: ["patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

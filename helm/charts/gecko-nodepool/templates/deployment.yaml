@@ -46,6 +46,8 @@ spec:
             - --log-format={{ .Values.logFormat }}
             - --workers={{ .Values.workers }}
             - --iam-dispatch-enforcement={{ .Values.iamDispatchEnforcement }}
+            - --gar-repository={{ .Values.garAccess.repository }}
+            - --iam-namespace={{ .Values.garAccess.iamNamespace }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
       {{- with .Values.nodeSelector }}

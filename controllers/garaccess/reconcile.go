@@ -15,30 +15,31 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
-func (r *Reconciler) ensureGrant(ctx context.Context, project, member string) (reconcile.Result, error) {
+func (r *Reconciler) ensureGrant(ctx context.Context, project, member string) (reconcile.Result, Readiness, error) {
 	desired := desiredGrant(r.config, project, member)
 	existing := NewPolicyMember()
 	err := r.kcc.Get(ctx, client.ObjectKeyFromObject(desired), existing)
+	observation := observeGrant(existing, desired, err)
 	if apierrors.IsNotFound(err) {
 		if err := r.kcc.Create(ctx, desired); err != nil {
-			return reconcile.Result{}, fmt.Errorf("create GAR Reader grant for %s: %w", project, err)
+			return reconcile.Result{}, observation, fmt.Errorf("create GAR Reader grant for %s: %w", project, err)
 		}
 		r.log.Infof(ctx, "gar-access: created %s/%s for %s", desired.GetNamespace(), desired.GetName(), project)
-		return reconcile.Result{RequeueAfter: retryPending}, nil
+		return reconcile.Result{RequeueAfter: retryPending}, observation, nil
 	}
 	if err != nil {
-		return reconcile.Result{}, fmt.Errorf("get GAR Reader grant for %s: %w", project, err)
+		return reconcile.Result{}, observation, fmt.Errorf("get GAR Reader grant for %s: %w", project, err)
 	}
 	matches, err := matchesGrant(existing, desired)
 	if err != nil {
-		return reconcile.Result{}, err
+		return reconcile.Result{}, observation, err
 	}
 	if !matches {
-		return reconcile.Result{}, fmt.Errorf("IAMPolicyMember %s does not match the Gecko-owned grant for %s", existing.GetName(), project)
+		return reconcile.Result{}, observation, fmt.Errorf("IAMPolicyMember %s does not match the Gecko-owned grant for %s", existing.GetName(), project)
 	}
 	if !existing.GetDeletionTimestamp().IsZero() {
 		// KCC's final deletion event queues grant recreation if consumers remain.
-		return reconcile.Result{}, nil
+		return reconcile.Result{}, observation, nil
 	}
 	annotations := existing.GetAnnotations()
 	_, hasLegacyConsumers := annotations[consumersKey]
@@ -50,17 +51,17 @@ func (r *Reconciler) ensureGrant(ctx context.Context, project, member string) (r
 		delete(annotations, consumersKey)
 		existing.SetAnnotations(annotations)
 		if err := r.kcc.Update(ctx, existing); err != nil {
-			return reconcile.Result{}, fmt.Errorf("update GAR grant metadata for %s: %w", project, err)
+			return reconcile.Result{}, observation, fmt.Errorf("update GAR grant metadata for %s: %w", project, err)
 		}
 	}
-	return reconcile.Result{}, nil
+	return reconcile.Result{}, observation, nil
 }
 
 // Cleanup retains every owner-namespace Cluster and exact canonical principal
 // references in other namespaces. Cluster finalization still owns worker cleanup.
 func (r *Reconciler) clustersRemain(ctx context.Context, project, member string) (bool, error) {
 	var clusters privatev1.ClusterList
-	if err := r.reader.List(ctx, &clusters); err != nil {
+	if err := r.gecko.List(ctx, &clusters); err != nil {
 		return false, fmt.Errorf("list Clusters before GAR grant cleanup for %s: %w", project, err)
 	}
 	for i := range clusters.Items {
