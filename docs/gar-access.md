@@ -4,9 +4,9 @@
 `roles/artifactregistry.reader` IAMPolicyMember per customer project. Config
 Connector (KCC) applies the declaration to Google Cloud.
 
-Grant reconciliation is asynchronous. Cluster creation and NodePool API
-acceptance do not wait on it. New NodePools wait before their first downstream
-dispatch. No service accounts, credential helpers, or image mirrors are created.
+Grant reconciliation is asynchronous. It gates first dispatch, not Cluster
+creation, NodePool API acceptance, or running workers. No service accounts,
+credential helpers, or image mirrors are created.
 
 ## Cluster identity
 
@@ -27,7 +27,7 @@ Google. Malformed identities are logged and excluded from grant identity selecti
 but their Clusters still count for retention. If the initial inventory contains
 Clusters but no eligible identity, Gecko leaves grants unchanged. Conflicting
 eligible identities return an error. These conditions do not trigger grant
-cleanup. A new NodePool without a valid matching grant waits.
+cleanup. No hardcoded mapping or cloud lookup is used.
 
 ## Configuration and permissions
 
@@ -42,11 +42,9 @@ garAccess:
 
 Regional Terraform publishes this name as the Argo root Helm value
 `gar_quay_repository`. Pass it as `garAccess.repository` to both regional
-`gecko-gar-access` and `gecko-nodepool` charts, with the same `garAccess.iamNamespace`.
-Install the grant controller and permissions before rolling out the updated
-NodePool controller. There is no additional gate enable flag.
-Gecko does not read the `argocd-cluster` Secret directly. Missing or malformed
-repository values fail Helm rendering or controller startup.
+charts, with the same `garAccess.iamNamespace`. Deploy `gecko-gar-access`
+before the NodePool gate. Gecko does not read the `argocd-cluster` Secret
+directly. Missing or malformed repository values fail rendering or startup.
 
 `garAccess.iamNamespace` defaults to `gecko-system`. The namespace must already
 exist, support KCC, and outlive Clusters. Customer bootstrap remains separate work.
@@ -64,19 +62,15 @@ it does not write grants or call Google IAM.
 
 ## NodePool dispatch
 
-Before recording a new dispatch commitment, the controller checks that the
-exact grant is active, unconditional, not deleting, and `Ready=True` for its
-current KCC generation. It checks again on the reconcile that actually sends
-the first apply request. While waiting, `NodePoolAvailable` reports
-`GARReaderGrantPending` or `GARReaderGrantCheckFailed` and the controller retries.
+Before first dispatch the controller requires an active, unconditional,
+non-deleting grant with `Ready=True` for its current generation.
+`NodePoolAvailable` reports `GARReaderGrantPending` or
+`GARReaderGrantCheckFailed` while waiting.
 
-An observed worker version, an acknowledged IAM dispatch for the object and
-parent, or persisted ApplyDesires for the placed NodePool group count as
-started. A pending IAM receipt without downstream evidence does not count
-across restarts. A partially delivered apply with persisted ApplyDesires can
-resume. Once started, scale-out, replacement, and upgrades are not gated;
-workers can still fail to pull images if the grant is lost. Deletion never
-reads KCC.
+An observed worker version, an acknowledged IAM dispatch, or persisted
+ApplyDesires count as started. A pending IAM receipt alone does not. Existing
+pools, including interrupted dispatches with ApplyDesires, continue without
+the gate. Deletion never reads KCC.
 
 ## Lifecycle
 

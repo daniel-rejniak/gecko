@@ -4,10 +4,11 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/openshift-online/gecko/controllers/client/transport"
 	"github.com/openshift-online/gecko/controllers/garaccess"
+	"github.com/openshift-online/gecko/controllers/util/logger"
 	privatev1 "github.com/openshift-online/gecko/platform-api/api/private/v1"
 
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -25,54 +26,39 @@ func (r *Reconciler) WithGARReader(reader client.Reader, config garaccess.Config
 	return r
 }
 
-func (r *Reconciler) waitForGAR(ctx context.Context, before, np *privatev1.NodePool, cluster *privatev1.Cluster, managementCluster, groupKey string) (bool, error) {
+func (r *Reconciler) garWaitReason(ctx context.Context, np *privatev1.NodePool, cluster *privatev1.Cluster, log logger.Logger) (reason, message string, err error) {
 	if r.garReader == nil || np.Status.Version != "" {
-		return false, nil
+		return "", "", nil
 	}
 	if receipt := dispatchedReceipt(np.Status.IAMDispatch); receipt != nil &&
 		receipt.ObjectUID == string(np.UID) && receipt.ClusterUID == string(cluster.UID) {
-		return false, nil
+		return "", "", nil
 	}
 
-	// A pending IAM receipt is written before Apply and is not evidence of
-	// delivery. Check the placed group for persisted ApplyDesires to recover
-	// both legacy and interrupted writes without waiting on KCC again.
-	history, err := r.transport.GetDeleteStatus(ctx, managementCluster, groupKey)
+	groupKey, err := transport.NodePoolGroupKey(np.Namespace, np.Spec.ClusterID, np.Name)
 	if err != nil {
-		return true, r.reportGARWait(ctx, before, np, garaccess.Readiness{
-			Status: metav1.ConditionUnknown, Reason: "DispatchHistoryUnavailable",
-		})
+		return "", "", fmt.Errorf("build group key: %w", err)
+	}
+	// A pending receipt isn't proof of dispatch, but a persisted ApplyDesire is.
+	history, err := r.transport.GetDeleteStatus(ctx, cluster.Status.PlacementResult.ManagementClusterName, groupKey)
+	if err != nil {
+		log.Debugf(ctx, "nodepool %s: DispatchHistoryUnavailable", np.Name)
+		return garGrantCheckFailed, "Unable to determine whether the NodePool has already been dispatched", nil
 	}
 	if history.ApplyDesiresCount > 0 {
-		return false, nil
+		return "", "", nil
 	}
-	observation := garaccess.CheckGrant(ctx, r.garReader, r.garConfig, cluster)
-	if observation.Status == metav1.ConditionTrue {
-		if isWaitingOnGAR(np) {
-			r.log.Infof(ctx, "nodepool %s/%s: %s (%s)", np.Namespace, np.Name, observation.Reason, observation.Key)
-		}
-		return false, nil
-	}
-	return true, r.reportGARWait(ctx, before, np, observation)
-}
 
-func (r *Reconciler) reportGARWait(ctx context.Context, before, np *privatev1.NodePool, observation garaccess.Readiness) error {
-	reason, message := garGrantPending, "Waiting for access to platform images in Artifact Registry"
-	switch {
-	case observation.Reason == "DispatchHistoryUnavailable":
-		reason, message = garGrantCheckFailed, "Unable to determine whether the NodePool has already been dispatched"
-	case observation.Status == metav1.ConditionUnknown:
-		reason, message = garGrantCheckFailed, "Unable to verify Artifact Registry access for workers"
+	grant := garaccess.CheckGrant(ctx, r.garReader, r.garConfig, cluster)
+	log.Debugf(ctx, "nodepool %s: %s (%s)", np.Name, grant.Reason, grant.Key)
+	switch grant.Status {
+	case metav1.ConditionTrue:
+		return "", "", nil
+	case metav1.ConditionUnknown:
+		return garGrantCheckFailed, "Unable to verify Artifact Registry access for workers", nil
+	default:
+		return garGrantPending, "Waiting for access to platform images in Artifact Registry", nil
 	}
-	if !setWaitingNPConditionsWithResourceReason(np, reason, message, observation.Reason) {
-		return nil
-	}
-	r.log.Infof(ctx, "nodepool %s/%s: %s (%s)", np.Namespace, np.Name, observation.Reason, observation.Key)
-	err := r.client.Status().Patch(ctx, np, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
-	if err != nil && !apierrors.IsConflict(err) {
-		return fmt.Errorf("record GAR dispatch gate: %w", err)
-	}
-	return nil
 }
 
 func isWaitingOnGAR(np *privatev1.NodePool) bool {

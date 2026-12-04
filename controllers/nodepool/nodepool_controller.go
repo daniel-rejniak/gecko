@@ -205,8 +205,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		return reconcile.Result{}, fmt.Errorf("nodepool reconciler: apply resources: %w", err)
 	}
 
-	// Gates, pending commitments and stale downstream feedback all retry quickly.
+	// If status is stale, skip condition updates and requeue quickly.
 	if mwStatus != nil && mwStatus.Stale {
+		log.Infof(ctx, "nodepool reconciler: nodepool %s status is stale, requeueing after %s", nodepoolID, requeuePending)
 		return reconcile.Result{RequeueAfter: requeuePending}, nil
 	}
 
@@ -249,6 +250,16 @@ func (r *Reconciler) waitForInstallation(ctx context.Context, np *privatev1.Node
 		msg := fmt.Sprintf("VR version %q does not match spec version %q",
 			np.Status.VersionResolution.ReleaseVersion, version)
 		result, err := wait("VersionMismatch", msg)
+		return result, true, err
+	}
+
+	// Gate: the GAR Reader grant must be ready before first dispatch.
+	reason, message, err := r.garWaitReason(ctx, np, cluster, log)
+	if err != nil {
+		return reconcile.Result{}, false, err
+	}
+	if reason != "" {
+		result, err := wait(reason, message)
 		return result, true, err
 	}
 	return reconcile.Result{}, false, nil
@@ -469,9 +480,6 @@ func (r *Reconciler) applyResources(ctx context.Context, np *privatev1.NodePool,
 		// Fail-closed and level-triggered: the next reconcile retries.
 		return &transport.Status{Stale: true}, false, nil
 	}
-	if waiting, err := r.waitForGAR(ctx, before, np, cluster, managementCluster, groupKey); waiting || err != nil {
-		return &transport.Status{Stale: true}, false, err
-	}
 	// With enforcement disabled the gate condition is informational: it is
 	// persisted by Reconcile's regular post-Apply status write, never a
 	// dedicated stale round-trip, so staged activation can observe what
@@ -633,15 +641,11 @@ func installationVersion(np *privatev1.NodePool) string {
 // setWaitingNPConditions sets NodePoolResourcesApplied and NodePoolAvailable to Unknown.
 // Returns true if either condition changed.
 func setWaitingNPConditions(np *privatev1.NodePool, reason, message string) bool {
-	return setWaitingNPConditionsWithResourceReason(np, reason, message, reason)
-}
-
-func setWaitingNPConditionsWithResourceReason(np *privatev1.NodePool, reason, message, resourceReason string) bool {
 	gen := np.Generation
 	a := meta.SetStatusCondition(&np.Status.Conditions, metav1.Condition{
 		Type:               "NodePoolResourcesApplied",
 		Status:             metav1.ConditionUnknown,
-		Reason:             resourceReason,
+		Reason:             reason,
 		Message:            message,
 		ObservedGeneration: gen,
 	})
